@@ -36,7 +36,7 @@ evaluating AI systems.
   - stats: Statistics for ToposKG geospatial knowledge graph
   - topos-update-tool: Tool for automatically updating ToposKG with latest source data.
   - experiments: directory containing scripts and readmes for the benchmarking, including scripts for GeoQuestions1089, MapQA, MultiGlobeQA, MapQA, GS-QA and the System evaluation for topological consistency
-  - topology-repair-suite: An analysis and implementation of the topology repair benchmark suite, how to generate the benchmark and how to evaluate the Topology Repair algorithm on it
+  - topology-repair-suite: An analysis and implementation of the topology repair benchmark suite, how to generate the benchmark and how to evaluate the Topology Repair algorithm on it. Evaluation results on a simple benchmark setting are also available here.
   - Queries.md: A file containing some starter queries for users wanting to query ToposKG.
 
 Further instructions on how to build and use its separate project is present in each subdirectory.
