@@ -60,7 +60,7 @@ sudo docker run --name graphdb-container -p 65530:7200 graphdb
 Use a persistent data volume or an existing repository backup when creating/recreating a container; the example alone does not import the KG. For remote access, configure authentication and network access appropriately. The endpoint used below is local:
 
 ```bash
-export ENDPOINT='http://localhost:65530/repositories/yago2topos'
+export ENDPOINT='url'
 export GOST='GoST/GoST-1.0-SNAPSHOT.jar'
 ```
 
