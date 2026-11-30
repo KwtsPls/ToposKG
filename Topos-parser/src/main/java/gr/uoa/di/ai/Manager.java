@@ -21,6 +21,10 @@ public class Manager {
                 gaulParser.parse(args[1],
                         args[2], Integer.parseInt(args[3]));
             }
+            case "gadm" -> {
+                GadmParser gadmParser = new GadmParser();
+                gadmParser.parse2ndLevel(args[1],args[2]);
+            }
             case "osm" -> {
                 OSMParser osmParser = new OSMParser();
                 osmParser.parse(args[1], args[2], args[3]);
@@ -86,6 +90,34 @@ public class Manager {
                         args.length > 10 ? args[10] : null,
                         args.length > 11 ? args[11] : null);
                 try {
+                    repair.repair();
+                } catch (Exception e) {
+                    throw new RuntimeException("Topological repair failed", e);
+                }
+            }
+            case "repair_topology_guidance" -> {
+                if (args.length < 9 || args.length > 13) {
+                    throw new IllegalArgumentException(
+                            "Usage: repair_topology_guidance <truth.nt> <target.nt> <mapping.csv> " +
+                                    "<out.nt> <truthClass> <targetClass> <isPartOfPredicate> <reference.nt> " +
+                                    "[threads] [epsilon] [targetWktPredicate] [parentIdPredicate]");
+                }
+
+                int threads = args.length > 9
+                        ? Integer.parseInt(args[9])
+                        : Runtime.getRuntime().availableProcessors();
+
+                double epsilon = args.length > 10
+                        ? Double.parseDouble(args[10]) : 1e-9;
+
+                TopologyRepair repair = new TopologyRepair(
+                        args[1], args[2], args[3], args[4],
+                        args[5], args[6], args[7], threads, epsilon,
+                        args.length > 11 ? args[11] : null,
+                        args.length > 12 ? args[12] : null);
+
+                try {
+                    repair.withGuidance(args[8]);
                     repair.repair();
                 } catch (Exception e) {
                     throw new RuntimeException("Topological repair failed", e);

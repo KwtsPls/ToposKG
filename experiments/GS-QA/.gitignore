@@ -1,0 +1,16 @@
+# Generated input/output and caches
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+external/
+outputs/*
+!outputs/.gitkeep
+data/work/*
+!data/work/.gitkeep
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.log
+.DS_Store

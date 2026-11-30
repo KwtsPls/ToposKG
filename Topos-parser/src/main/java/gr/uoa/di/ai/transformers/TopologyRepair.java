@@ -24,6 +24,7 @@ import java.util.stream.Collectors;
  * Top-down correction of a target RDF administrative hierarchy.
  *
  * Each CSV-mapped entry entity gets its immutable ground-truth geometry.
+ * Optional guidance uses independently matched descendant polygons only for gaps and contested areas.
  * Descendants are fitted into their corrected parent's geometry, with no
  * positive-area intersections or uncovered positive-area regions.
  *
@@ -49,6 +50,7 @@ public final class TopologyRepair {
     private final int threads;
     private final double epsilon;
     private final String targetWktPredicate; // null means standard GeoSPARQL
+    private Path guidanceFile; // optional independent descendant reference KG
     private final String parentIdPredicate; // null means direct IRI relationships only
 
     /** Matches the project's transformer pattern: construct, then invoke repair(). */
@@ -95,6 +97,24 @@ public final class TopologyRepair {
                 parentPredicate, Runtime.getRuntime().availableProcessors(), 1e-9);
     }
 
+    /** Optional independent KG; roots still come from the original root truth file. */
+    public TopologyRepair withGuidance(String referenceKg) {
+        this.guidanceFile = Path.of(referenceKg);
+        return this;
+    }
+
+    /** Standalone entry point; existing constructors and repair() remain compatible. */
+    public static void main(String[] args) throws Exception {
+        if (args.length != 9 && args.length != 10) {
+            System.err.println("Usage: TopologyRepair truth.nt target.nt mappings.csv output.nt truthClass targetClass parentPredicate threads epsilon [guidance.nt]");
+            System.exit(2);
+        }
+        TopologyRepair repair = new TopologyRepair(args[0], args[1], args[2], args[3],
+                args[4], args[5], args[6], Integer.parseInt(args[7]), Double.parseDouble(args[8]));
+        if (args.length == 10) repair.withGuidance(args[9]);
+        repair.repair();
+    }
+
     record WktData(Geometry geom, String crs) {}
     static final class Dataset {
         final Map<String,Set<String>> types = new HashMap<>();
@@ -110,6 +130,13 @@ public final class TopologyRepair {
         Result(String id, Geometry geom){this.id=id;this.geom=geom;}
     }
     record GroupResult(String parent, List<Result> corrected, double uncoveredArea, double overlapArea, boolean skipped) {}
+
+    // Opt-in for batch experiments: retain a failed group's original descendants.
+    // Do not swallow configuration, hierarchy, I/O, or other programming errors.
+    private static final boolean SKIP_FAILED_GROUPS = Boolean.getBoolean("topos.repair.skipFailedGroups");
+    private static final class GroupValidationException extends IllegalStateException {
+        GroupValidationException(String message) { super(message); }
+    }
 
     // Instrumentation never alters operands or coordinates.
     private static final ConcurrentHashMap<Long, WorkStatus> ACTIVE = new ConcurrentHashMap<>();
@@ -181,7 +208,13 @@ public final class TopologyRepair {
         WorkStatus st = CURRENT.get();
         long start = System.nanoTime();
         if (st != null) { st.operation="UnaryUnionOp"; st.operationStarted=start; }
-        try { return UnaryUnionOp.union(geometries); }
+        try {
+            try { return UnaryUnionOp.union(geometries); }
+            catch (TopologyException ex) {
+                log("ROBUST_RETRY union parent=%s: %s", st == null ? "unknown" : st.parent, ex);
+                return OverlayNGRobust.union(GF.createGeometryCollection(geometries.toArray(new Geometry[0])));
+            }
+        }
         finally {
             long elapsed = System.nanoTime()-start;
             OVERLAYS.incrementAndGet(); OVERLAY_NANOS.addAndGet(elapsed);
@@ -434,6 +467,9 @@ public final class TopologyRepair {
         hierarchy.children.clear(); hierarchy.parent.clear();
         log("RDF loading complete; starting top-down repair with %d threads, epsilon=%.9g", threads, epsilon);
 
+        final Map<String,WktData> guidance = guidanceFile == null ? Map.of() :
+                loadGuidance(targetFile, guidanceFile, hierarchyIds(targetRoots, reachableIds));
+
         Map<String,Geometry> corrected = new HashMap<>();
         Map<String,String> correctedCrs = new HashMap<>();
         List<String> roots = new ArrayList<>();
@@ -464,7 +500,8 @@ public final class TopologyRepair {
         ScheduledExecutorService monitor = startMonitor();
         Set<String> visited=new HashSet<>(roots);
         List<String> frontier=new ArrayList<>(roots);
-        int level=0, modified=0;
+        int level=0, modified=0, skippedGroups=0, skippedDescendants=0;
+        log("Skip failed geometry groups: %s", SKIP_FAILED_GROUPS);
         phaseStarted = System.nanoTime();
         try {
             while(!frontier.isEmpty()) {
@@ -477,6 +514,7 @@ public final class TopologyRepair {
                     List<String> children = new ArrayList<>(raw);
                     Geometry parentGeom=corrected.get(p);
                     if(parentGeom==null) throw new IllegalStateException("Uncorrected parent: "+p);
+                    final String groupCrs = correctedCrs.get(p);
                     tasks.add(pool.submit(() -> {
                         WorkStatus status = new WorkStatus(p, children.size());
                         long threadId = Thread.currentThread().getId();
@@ -485,10 +523,36 @@ public final class TopologyRepair {
                         log("START parent=%s level=%d children=%d parentPoints=%d parentArea=%.9g",
                                 p, levelForLog, children.size(), parentGeom.getNumPoints(), parentGeom.getArea());
                         try {
-                            GroupResult result = repairGroup(p, parentGeom, children, target.entityGeoms, epsilon);
+                            Map<String,Geometry> groupGuide = new HashMap<>();
+                            if (guidanceFile != null) {
+                                String parentCrs = groupCrs;
+                                for (String id : children) {
+                                    WktData ref = guidance.get(id);
+                                    if (ref == null) continue;
+                                    if (!Objects.equals(parentCrs, ref.crs())) {
+                                        log("GUIDE CRS mismatch child=%s reference=%s parent=%s", id, ref.crs(), parentCrs);
+                                        continue;
+                                    }
+                                    String inputCrs = target.entityCrs.get(id);
+                                    if (inputCrs != null && !Objects.equals(parentCrs, inputCrs)) {
+                                        log("GUIDE target CRS mismatch child=%s", id);
+                                        continue;
+                                    }
+                                    groupGuide.put(id, ref.geom());
+                                }
+                            }
+                            GroupResult result = groupGuide.isEmpty()
+                                    ? repairGroup(p, parentGeom, children, target.entityGeoms, epsilon)
+                                    : repairGroupInformed(p, parentGeom, children, target.entityGeoms, groupGuide, epsilon);
                             log("DONE parent=%s duration=%.3fs overlays=%d skipped=%s",
                                     p, (System.nanoTime()-status.began)/1e9, status.overlayCount, result.skipped);
                             return result;
+                        } catch (TopologyException | GroupValidationException ex) {
+                            log("GEOMETRY_FAILURE parent=%s stage=%s: %s", p, status.stage, ex);
+                            if (!SKIP_FAILED_GROUPS) throw ex;
+                            log("SKIPPED_GEOMETRY_GROUP parent=%s children=%d mode=%s reason=%s",
+                                    p, children.size(), guidanceFile == null ? "baseline" : "guided", ex);
+                            return new GroupResult(p, List.of(), Double.NaN, Double.NaN, true);
                         } catch (RuntimeException ex) {
                             log("FAILED parent=%s stage=%s operation=%s duration=%.3fs: %s",
                                     p, status.stage, status.operation, (System.nanoTime()-status.began)/1e9, ex);
@@ -505,8 +569,18 @@ public final class TopologyRepair {
                     if (finishedGroups % 100 == 0 || finishedGroups == tasks.size())
                         log("Level %d: completed %,d / %,d parent groups", level, finishedGroups, tasks.size());
                     if (r.skipped) {
-                        System.err.printf("[WARN] Skipping subtree under %s: all immediate child geometries lie outside "
-                                + "the corrected parent or are empty. Check CRS, hierarchy, and entry mappings.%n", r.parent);
+                        skippedGroups++;
+                        ArrayDeque<String> pending = new ArrayDeque<>(target.children.getOrDefault(r.parent, List.of()));
+                        Set<String> omitted = new HashSet<>();
+                        while (!pending.isEmpty()) {
+                            String id = pending.removeFirst();
+                            if (!omitted.add(id)) continue;
+                            log("SKIPPED_DESCENDANT parent=%s entity=%s", r.parent, id);
+                            pending.addAll(target.children.getOrDefault(id, List.of()));
+                        }
+                        skippedDescendants += omitted.size();
+                        log("SKIPPED_SUBTREE parent=%s descendants=%d original descendant geometries retained; consistency not guaranteed",
+                                r.parent, omitted.size());
                         continue;
                     }
                     for(Result child:r.corrected) {
@@ -523,6 +597,8 @@ public final class TopologyRepair {
                 level++;
             }
         } finally { pool.shutdownNow(); monitor.shutdownNow(); }
+        log("REPAIR_STATUS status=%s skippedGroups=%d skippedDescendants=%d",
+                skippedGroups == 0 ? "COMPLETE" : "PARTIAL", skippedGroups, skippedDescendants);
         log("Timing: geometry correction %.2fs", (System.nanoTime() - phaseStarted) / 1e9);
         log("Writing repaired RDF: %,d corrected geometries -> %s", corrected.size(), outputFile);
         phaseStarted = System.nanoTime();
@@ -531,6 +607,160 @@ public final class TopologyRepair {
         log("Elapsed %.1f seconds", (System.nanoTime() - started) / 1e9);
         System.out.printf("Completed: %d matched roots, %d descendants processed, %d levels; output: %s%n",
                 roots.size(),modified,level,outputFile);
+    }
+
+    private static Set<String> hierarchyIds(Set<String> roots, Set<String> reachable) {
+        Set<String> ids = new HashSet<>(reachable);
+        ids.removeAll(roots);
+        return ids;
+    }
+
+    /** Exact, auditable matching. No fuzzy or geometry-only guesses for absent shapes. */
+    private static Map<String, Set<String>> identityKeys(Path file, Set<String> filter) throws Exception {
+        Map<String, Set<String>> keys = new HashMap<>();
+        try (InputStream in = new BufferedInputStream(Files.newInputStream(file), 1 << 20)) {
+            NxParser parser = new NxParser(); parser.parse(in);
+            while (parser.hasNext()) {
+                Node[] t = parser.next();
+                if (t.length != 3) continue;
+                String id = iri(t[0]), pred = iri(t[1]);
+                if (filter != null && !filter.contains(id)) continue;
+                String local = pred.substring(Math.max(pred.lastIndexOf(':'), Math.max(pred.lastIndexOf('/'), pred.lastIndexOf('#'))) + 1)
+                        .toLowerCase(Locale.ROOT);
+                String key = null;
+                if (local.equals("hasfipscode") && t[2] instanceof Literal l) {
+                    String value = l.getLabel().trim();
+                    if (value.matches("[0-9]{5}")) key = "fips:" + value;
+                } else if (local.equals("benchmarkkey") && t[2] instanceof Literal l) {
+                    key = "qualified:" + l.getLabel().trim().toLowerCase(Locale.ROOT);
+                } else if (local.equals("haswikipediaurl")) {
+                    String value = t[2] instanceof Literal l ? l.getLabel() : iri(t[2]);
+                    if (value.startsWith("https://en.wikipedia.org/wiki/") || value.startsWith("http://en.wikipedia.org/wiki/"))
+                        key = "wiki:" + value.substring(value.indexOf("/wiki/") + 6).replace(' ', '_');
+                }
+                if (key != null || pred.equals(HAS_GEOM)) {
+                    Set<String> set = keys.computeIfAbsent(id, k -> new HashSet<>());
+                    set.add("iri:" + id);
+                    if (key != null) set.add(key);
+                }
+            }
+        }
+        if (filter != null) for (String id : filter)
+            keys.computeIfAbsent(id, k -> new HashSet<>()).add("iri:" + id);
+        return keys;
+    }
+
+    private static Map<String,WktData> loadGuidance(Path target, Path reference, Set<String> ids) throws Exception {
+        Map<String,Set<String>> targetKeys = identityKeys(target, ids);
+        Map<String,Set<String>> referenceKeys = identityKeys(reference, null);
+        Map<String,Set<String>> inverted = new HashMap<>();
+        for (var e : referenceKeys.entrySet()) for (String key : e.getValue())
+            inverted.computeIfAbsent(key, k -> new HashSet<>()).add(e.getKey());
+        Map<String,String> matches = new TreeMap<>();
+        Map<String,Integer> usage = new HashMap<>();
+        int ambiguous = 0;
+        for (var e : targetKeys.entrySet()) {
+            Set<String> candidates = new HashSet<>();
+            for (String key : e.getValue()) {
+                Set<String> hit = inverted.getOrDefault(key, Set.of());
+                if (hit.size() == 1) candidates.add(hit.iterator().next());
+            }
+            if (candidates.size() != 1) {
+                if (candidates.size() > 1) ambiguous++;
+                continue;
+            }
+            String ref = candidates.iterator().next();
+            matches.put(e.getKey(), ref);
+            usage.merge(ref, 1, Integer::sum);
+        }
+        matches.entrySet().removeIf(e -> usage.get(e.getValue()) != 1);
+        Dataset ref = readRelevant(reference, new HashSet<>(matches.values()), null, "Guidance KG");
+        Map<String,WktData> result = new HashMap<>();
+        for (var e : matches.entrySet()) {
+            Geometry g = ref.entityGeoms.get(e.getValue());
+            if (g == null || g.isEmpty() || !isPolygonal(g) || !g.isValid()) continue;
+            result.put(e.getKey(), new WktData(g, ref.entityCrs.getOrDefault(e.getValue(), DEFAULT_CRS)));
+            log("GUIDE MATCH target=%s reference=%s", e.getKey(), e.getValue());
+        }
+        log("GUIDE matched=%d/%d ambiguous=%d uniqueIdentityMatches=%d; remaining entities use baseline", result.size(), ids.size(), ambiguous, matches.size());
+        return result;
+    }
+
+    /** Preserve exclusive input territory. Optimize reference agreement only on the
+     * unassigned area (gaps and contested interiors), then use the original heuristics
+     * wherever no reference supplies ownership. */
+    private static GroupResult repairGroupInformed(String pid, Geometry parent, List<String> ids,
+                                                   Map<String,Geometry> original, Map<String,Geometry> guide, double eps) {
+        if (ids.size() == 1) return repairGroup(pid, parent, ids, original, eps);
+        stage("guided clipping and exclusive territories");
+        Map<String,Geometry> clipped = new LinkedHashMap<>();
+        STRtree index = new STRtree();
+        Set<String> missing = new HashSet<>();
+        for (String id : ids) {
+            Geometry g = original.get(id);
+            if (g == null || g.isEmpty() || !isPolygonal(g)) {
+                missing.add(id);
+                g = GF.createPolygon();
+            } else {
+                g = polygonal(fix(g));
+                if (!coversRobust(parent, g, pid, id)) g = polygonal(intersection(parent, g));
+            }
+            clipped.put(id, g);
+            if (!g.isEmpty()) index.insert(g.getEnvelopeInternal(), id);
+        }
+        index.build();
+        List<String> priority = new ArrayList<>(ids);
+        priority.sort(Comparator.<String>comparingDouble(id -> -clipped.get(id).getArea()).thenComparing(id -> id));
+        Map<String,Geometry> allocated = new LinkedHashMap<>();
+        for (String id : priority) {
+            Geometry g = clipped.get(id);
+            List<Geometry> blockers = new ArrayList<>();
+            if (!g.isEmpty()) for (Object item : index.query(g.getEnvelopeInternal())) {
+                String other = (String)item;
+                if (!other.equals(id) && interiorsIntersect(g, clipped.get(other), id, other)) blockers.add(clipped.get(other));
+            }
+            allocated.put(id, blockers.isEmpty() ? g : polygonal(difference(g, unionAll(blockers))));
+        }
+        Geometry inputUnion = unionAll(clipped.values());
+        double inputGap = polygonal(difference(parent, inputUnion)).getArea();
+        double inputOverlap = Math.max(0, clipped.values().stream().mapToDouble(Geometry::getArea).sum() - inputUnion.getArea());
+        Geometry residual = polygonal(difference(parent, unionAll(allocated.values())));
+        if (residual.isEmpty() || residual.getArea() <= eps)
+            return repairGroup(pid, parent, ids, original, eps);
+
+        stage("allocate reference-supported contested and missing territory");
+        List<String> guideOrder = new ArrayList<>(priority);
+        // Tie-break conflicting reference claims: missing entities first, then
+        // original area priority and stable entity ID. Only the residual can move.
+        guideOrder.sort(Comparator.comparing((String id) -> !missing.contains(id)));
+        int guided = 0;
+        double guidedArea = 0;
+        for (String id : guideOrder) {
+            Geometry ref = guide.get(id);
+            if (ref == null || residual.isEmpty()) continue;
+            Geometry claim = polygonal(intersection(residual, ref));
+            if (claim.isEmpty() || claim.getArea() <= 0) continue;
+            allocated.put(id, polygonal(union(allocated.get(id), claim)));
+            residual = polygonal(difference(residual, claim));
+            guided++; guidedArea += claim.getArea();
+        }
+        if (guided == 0) return repairGroup(pid, parent, ids, original, eps);
+
+        stage("restore unsupported original claims");
+        // Preserve original priority on contested areas not covered by guidance.
+        for (String id : priority) {
+            if (residual.isEmpty()) break;
+            Geometry claim = polygonal(intersection(residual, clipped.get(id)));
+            if (claim.isEmpty()) continue;
+            allocated.put(id, polygonal(union(allocated.get(id), claim)));
+            residual = polygonal(difference(residual, claim));
+        }
+        log("GUIDED parent=%s children=%d guidedChildren=%d guidedArea=%.9g residualArea=%.9g", pid, ids.size(), guided, guidedArea, residual.getArea());
+        // Baseline handles unsupported gaps, unresolved missing entities, and final validation.
+        // Passing an empty polygon for a fully consumed known child would make the baseline
+        // treat it as missing; this is intentionally subject to its existing fallback policy.
+        GroupResult result = repairGroup(pid, parent, ids, allocated, eps);
+        return new GroupResult(pid, result.corrected, inputGap, inputOverlap, result.skipped);
     }
 
     private static GroupResult repairGroup(String pid, Geometry parent, List<String> ids,
@@ -547,15 +777,13 @@ public final class TopologyRepair {
                 return new GroupResult(pid, List.of(new Result(childId, parent.copy())), parent.getArea(), 0, false);
             }
             Geometry valid = fix(input);
-            if (!parent.getEnvelopeInternal().intersects(valid.getEnvelopeInternal())
-                    || !parent.intersects(valid)
-                    || !parent.relate(valid, "T********")) {
+            if (!interiorsIntersect(parent, valid, pid, childId)) {
                 log("SKIP singleton parent=%s child=%s: no positive-area intersection", pid, childId);
                 return new GroupResult(pid, List.of(), parent.getArea(), 0, true);
             }
             // Exact topology: same parent polygon, no JTS union/difference needed.
             // The parent-minus-clipped-child input gap is reported by area subtraction.
-            double insideArea = parent.covers(valid) ? valid.getArea() :
+            double insideArea = coversRobust(parent, valid, pid, childId) ? valid.getArea() :
                     polygonal(intersection(parent, valid)).getArea();
             double missingArea = Math.max(0, parent.getArea() - insideArea);
             log("FAST singleton parent=%s child=%s inputMissingArea=%.9g", pid, childId, missingArea);
@@ -578,7 +806,7 @@ public final class TopologyRepair {
             Geometry clippedGeom;
             if (!parent.getEnvelopeInternal().intersects(g.getEnvelopeInternal())) {
                 clippedGeom = GF.createPolygon();
-            } else if (parent.covers(g)) {
+            } else if (coversRobust(parent, g, pid, id)) {
                 clippedGeom = g; // No overlay needed when the parent fully contains the child.
             } else {
                 clippedGeom = polygonal(intersection(parent,g));
@@ -602,7 +830,7 @@ public final class TopologyRepair {
                 Geometry candidateUnion = unionAll(clipped.stream()
                         .map(r -> r.geom).collect(Collectors.toList()));
                 if (Math.abs(candidateUnion.getArea() - childAreaSum) <= eps
-                        && candidateUnion.equalsTopo(parent)) {
+                        && equalsTopoRobust(candidateUnion, parent, pid)) {
                     return new GroupResult(pid, clipped, 0.0, 0.0, false);
                 }
             }
@@ -634,17 +862,18 @@ public final class TopologyRepair {
         for(int i=0;i<clipped.size();i++) {
             Result r=clipped.get(i);
             inputSum+=r.geom.getArea();
-            List<Geometry> earlier=new ArrayList<>();
+            List<Result> earlier=new ArrayList<>();
             for(Object obj:candidateIndex.query(r.geom.getEnvelopeInternal())) {
                 int j=(Integer)obj;
-                if(j<i)earlier.add(clipped.get(j).geom);
+                if(j<i)earlier.add(clipped.get(j));
             }
             Geometry remaining=r.geom;
             if(!earlier.isEmpty() && !r.geom.isEmpty()) {
                 // Envelope collisions can be boundary-only; avoid union when there is no area overlap.
                 List<Geometry> actual = new ArrayList<>();
-                for (Geometry blocker : earlier) {
-                    if (r.geom.relate(blocker, "T********")) actual.add(blocker);
+                for (Result blocker : earlier) {
+                    if (interiorsIntersect(r.geom, blocker.geom, r.id, blocker.id))
+                        actual.add(blocker.geom);
                 }
                 if (!actual.isEmpty()) {
                     clippedOverlaps++;
@@ -767,16 +996,16 @@ public final class TopologyRepair {
         stage("final topology validation");
         double remainingGap=polygonal(difference(parent,finalUnion)).getArea();
         // Every allocated child is clipped to parent; union cannot overflow except overlay roundoff.
-        double overflow = parent.covers(finalUnion) ? 0.0 : polygonal(difference(finalUnion,parent)).getArea();
+        double overflow = coversRobust(parent, finalUnion, pid, "child-union") ? 0.0 : polygonal(difference(finalUnion,parent)).getArea();
         if(remainingGap>eps || overflow>eps)
-            throw new IllegalStateException("Coverage validation failed for " + pid + ": gap="+remainingGap+", overflow="+overflow);
+            throw new GroupValidationException("Coverage validation failed for " + pid + ": gap="+remainingGap+", overflow="+overflow);
         double sum=0;
         for(Result r:allocated) {
-            if(!r.geom.isValid()) throw new IllegalStateException("Invalid result: "+r.id);
+            if(!r.geom.isValid()) throw new GroupValidationException("Invalid result: "+r.id);
             sum+=r.geom.getArea();
         }
         if(sum-finalUnion.getArea()>eps)
-            throw new IllegalStateException("Children overlap by area in " + pid);
+            throw new GroupValidationException("Children overlap by area in " + pid);
         return new GroupResult(pid,allocated,missing,overlap,false);
     }
 
@@ -848,6 +1077,37 @@ public final class TopologyRepair {
         Geometry ba = a.getBoundary(), bb = b.getBoundary();
         if (!ba.getEnvelopeInternal().intersects(bb.getEnvelopeInternal())) return 0;
         return intersection(ba, bb).getLength();
+    }
+
+    /** Fast predicate normally; retry with robust overlay for polygonal operands.
+     * Do not use epsilon here: every positive-area intersection is contested. */
+    static boolean interiorsIntersect(Geometry a, Geometry b, String aId, String bId) {
+        if (a.isEmpty() || b.isEmpty() || !a.getEnvelopeInternal().intersects(b.getEnvelopeInternal()))
+            return false;
+        try {
+            return a.relate(b, "T********");
+        } catch (TopologyException ex) {
+            log("ROBUST_RETRY relate a=%s b=%s: %s", aId, bId, ex);
+            return intersection(a, b).getArea() > 0.0;
+        }
+    }
+
+    static boolean coversRobust(Geometry a, Geometry b, String aId, String bId) {
+        try {
+            return a.covers(b);
+        } catch (TopologyException ex) {
+            log("ROBUST_RETRY covers a=%s b=%s: %s", aId, bId, ex);
+            return difference(b, a).isEmpty();
+        }
+    }
+
+    static boolean equalsTopoRobust(Geometry a, Geometry b, String parentId) {
+        try {
+            return a.equalsTopo(b);
+        } catch (TopologyException ex) {
+            log("ROBUST_RETRY equalsTopo parent=%s: %s", parentId, ex);
+            return difference(a, b).isEmpty() && difference(b, a).isEmpty();
+        }
     }
 
     static Geometry intersection(Geometry a,Geometry b){

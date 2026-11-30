@@ -1,0 +1,9 @@
+{
+  "tables": [
+    {"table":"public.parks", "id":"id", "geometry":"geometry"},
+    {"table":"public.lakes", "id":"id", "geometry":"geometry"},
+    {"table":"public.roads", "id":"id", "geometry":"geometry"},
+    {"table":"public.pois", "id":"id", "geometry":"geometry"},
+    {"table":"public.postal_codes", "id":"id", "geometry":"geometry"}
+  ]
+}

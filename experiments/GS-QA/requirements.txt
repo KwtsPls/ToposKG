@@ -1,0 +1,9 @@
+# Python 3.10+; Python 3.11 is recommended.
+shapely>=2.0,<3
+pyproj>=3.4,<4
+rdflib>=6.3,<9
+rapidfuzz>=3,<4
+Unidecode>=1.3,<2
+# Optional for scripts/03_postgis_geometry_audit.py or script 09 in PostGIS mode:
+# psycopg[binary]>=3.1,<4  # For scripts/03_postgis_geometry_audit.py
+# psycopg2-binary>=2.9,<3  # For scripts/09_evaluate_gsqa_topology.py --postgis-dsn

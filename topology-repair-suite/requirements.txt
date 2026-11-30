@@ -1,0 +1,5 @@
+shapely>=2.0,<3
+rdflib>=7,<8
+pyproj>=3.6,<4
+
+numpy>=1.21

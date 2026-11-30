@@ -1,0 +1,27 @@
+{
+  "us_atlas": {
+    "file": "us-atlas-counties.nt",
+    "county_class": "http://pnyqa.di.uoa.gr/ontology/County",
+    "fips_predicate": "http://pnyqa.di.uoa.gr/ontology/hasFipsCode",
+    "name_predicate": "http://pnyqa.di.uoa.gr/ontology/hasName",
+    "description_predicate": "http://pnyqa.di.uoa.gr/ontology/hasDescription",
+    "assume_epsg4326_lonlat": true
+  },
+  "gaul": {
+    "file": "GAUL_USA.nt",
+    "county_class": "http://toposkg.di.uoa.gr/ontology/AdminUnit_Level2",
+    "name_predicate": "http://toposkg.di.uoa.gr/ontology/hasName",
+    "parent_predicate": "http://toposkg.di.uoa.gr/ontology/hasUpperAdminUnit",
+    "infer_state_from_atlas": false,
+    "assume_epsg4326_lonlat": true
+  },
+  "gadm": {
+    "file": "GADM_USA.nt",
+    "county_class": "http://toposkg.di.uoa.gr/ontology/GADM_3rdOrder_AdministrativeUnit",
+    "name_predicate": "http://toposkg.di.uoa.gr/ontology/hasGADM_Name",
+    "parent_predicate": "http://toposkg.di.uoa.gr/ontology/hasGADM_UpperLevelUnit",
+    "parent_id_predicate": "http://toposkg.di.uoa.gr/ontology/hasGADM_ID",
+    "infer_state_from_atlas": false,
+    "assume_epsg4326_lonlat": true
+  }
+}
