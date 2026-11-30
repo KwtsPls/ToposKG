@@ -1,0 +1,8 @@
+{
+  "benchmark": "multiglobeqa",
+  "benchmark_version": "SYNTHETIC-example-NOT-real-data",
+  "original_kg": "fake-original-snapshot-sha256",
+  "repaired_kg": "fake-repaired-snapshot-sha256",
+  "retriever": "bounded-entity-neighborhood-v1",
+  "retrieval_config": "seed=2026;max_facts=16;max_chars=500;radius=2;stable_ranking=v1"
+}

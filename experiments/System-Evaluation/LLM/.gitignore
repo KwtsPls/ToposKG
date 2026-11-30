@@ -1,0 +1,15 @@
+api_keys.env
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+data/
+prepared/
+results/
+results_geoquery/
+scored/
+scored_geoquery/
+scored_consistency*/
+final_tables*/

@@ -1,0 +1,3 @@
+{"id":"fake-001","mapping_status":"verified","repair_status":"complete","corrected_gold":false,"adjudication_status":"verified","adjudicated_gold":false,"adjudication_source":"SYNTHETIC independent geometry check","corrected_is_true_premise":true,"repair_ids":["fake-patch-1"]}
+{"id":"fake-002","mapping_status":"unmatched","repair_status":"pending","corrected_gold":null,"adjudication_status":"pending","adjudicated_gold":null}
+{"id":"fake-003","mapping_status":"verified","repair_status":"complete","corrected_gold":true,"adjudication_status":"verified","adjudicated_gold":false,"adjudication_source":"SYNTHETIC independent geometry check","corrected_is_true_premise":true}

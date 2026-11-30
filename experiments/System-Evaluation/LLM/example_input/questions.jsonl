@@ -1,0 +1,3 @@
+{"id":"fake-001","question":"Is example area A within example region B?","answer_type":"boolean","original_gold":true,"kg_source":"osmh3kg","sfid":"E","is_true_premise":true,"is_multimodal":false,"entity_ids":["fake-A","fake-B"]}
+{"id":"fake-002","question":"Is example area C within example region D?","answer_type":"boolean","original_gold":true,"kg_source":"osmh3kg","sfid":"E","is_true_premise":true,"is_multimodal":false}
+{"id":"fake-003","question":"Is example area E within example region F?","answer_type":"boolean","original_gold":true,"kg_source":"worldkg","sfid":"C","is_true_premise":true,"is_multimodal":false}

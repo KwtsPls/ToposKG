@@ -1,0 +1,5 @@
+# Python 3.10+; offline preparation/scoring otherwise uses the standard library.
+rdflib>=6
+shapely>=2
+openai>=2
+Brotli>=1.2.0
